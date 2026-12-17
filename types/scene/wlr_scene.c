@@ -413,12 +413,21 @@ static void logical_to_buffer_coords(pixman_region32_t *region, const struct ren
 	wlr_region_transform(region, region, transform, data->trans_width, data->trans_height);
 }
 
+static void scene_output_buffer_size(struct wlr_output *output, int *w, int *h) {
+	*w = output->width;
+	*h = output->height;
+	if (output_offload_transform(output)) {
+		wlr_output_transform_coords(output->transform, w, h);
+	}
+}
+
 static void output_to_buffer_coords(pixman_region32_t *damage, struct wlr_output *output) {
 	int width, height;
 	wlr_output_transformed_resolution(output, &width, &height);
 
-	wlr_region_transform(damage, damage,
-		wlr_output_transform_invert(output->transform), width, height);
+	enum wl_output_transform transform = output_offload_transform(output) ?
+		WL_OUTPUT_TRANSFORM_NORMAL : wlr_output_transform_invert(output->transform);
+	wlr_region_transform(damage, damage, transform, width, height);
 }
 
 static int scale_length(int length, int offset, float scale) {
@@ -444,7 +453,9 @@ static void scene_output_damage(struct wlr_scene_output *scene_output,
 
 	pixman_region32_t clipped;
 	pixman_region32_init(&clipped);
-	pixman_region32_intersect_rect(&clipped, damage, 0, 0, output->width, output->height);
+	int buffer_width, buffer_height;
+	scene_output_buffer_size(output, &buffer_width, &buffer_height);
+	pixman_region32_intersect_rect(&clipped, damage, 0, 0, buffer_width, buffer_height);
 
 	if (!pixman_region32_empty(&clipped)) {
 		wlr_output_schedule_frame(scene_output->output);
@@ -461,7 +472,9 @@ static void scene_output_damage_whole(struct wlr_scene_output *scene_output) {
 	struct wlr_output *output = scene_output->output;
 
 	pixman_region32_t damage;
-	pixman_region32_init_rect(&damage, 0, 0, output->width, output->height);
+	int buffer_width, buffer_height;
+	scene_output_buffer_size(output, &buffer_width, &buffer_height);
+	pixman_region32_init_rect(&damage, 0, 0, buffer_width, buffer_height);
 	scene_output_damage(scene_output, &damage);
 	pixman_region32_fini(&damage);
 }
@@ -1803,8 +1816,9 @@ static void scene_output_handle_damage(struct wl_listener *listener, void *data)
 	pixman_region32_t damage;
 	pixman_region32_init(&damage);
 	pixman_region32_copy(&damage, event->damage);
-	wlr_region_transform(&damage, &damage,
-		wlr_output_transform_invert(output->transform), width, height);
+	enum wl_output_transform transform = output_offload_transform(output) ?
+		WL_OUTPUT_TRANSFORM_NORMAL : wlr_output_transform_invert(output->transform);
+	wlr_region_transform(&damage, &damage, transform, width, height);
 	scene_output_damage(scene_output, &damage);
 	pixman_region32_fini(&damage);
 }
@@ -2149,8 +2163,23 @@ static enum scene_direct_scanout_result scene_entry_try_direct_scanout(
 		.height = default_height,
 	};
 
-	if (buffer->transform != data->transform) {
-		return SCANOUT_INELIGIBLE;
+	bool offload_transform = output_offload_transform(scene_output->output);
+	enum wl_output_transform scanout_transform = offload_transform ?
+		scene_output->output->transform : data->transform;
+	enum wl_output_transform plane_transform = WL_OUTPUT_TRANSFORM_NORMAL;
+	if (buffer->transform != scanout_transform) {
+		plane_transform = wlr_output_transform_compose(scanout_transform,
+			wlr_output_transform_invert(buffer->transform));
+		if (plane_transform >= WL_OUTPUT_TRANSFORM_FLIPPED) {
+			return SCANOUT_INELIGIBLE;
+		}
+		// the plane rotates a buffer it can take even when the output is composited
+		if (!scene_output->output->offload_transform_enabled ||
+				!scene_output->output->offload_transform_supported ||
+				!output_rotate_plane_fits(scene_output->output,
+					plane_transform, buffer->buffer->height)) {
+			return SCANOUT_INELIGIBLE;
+		}
 	}
 
 	const struct wlr_output_image_description *img_desc = output_pending_image_description(scene_output->output, state);
@@ -2183,11 +2212,28 @@ static enum scene_direct_scanout_result scene_entry_try_direct_scanout(
 	}
 
 	// Translate the position from scene coordinates to output coordinates
-	pending.buffer_dst_box.x = entry->x - scene_output->x;
-	pending.buffer_dst_box.y = entry->y - scene_output->y;
+	if (offload_transform) {
+		// the node must cover the whole output, the plane scales and rotates it onto the mode
+		int sw, sh, ow, oh;
+		scene_node_get_size(node, &sw, &sh);
+		wlr_output_effective_resolution(scene_output->output, &ow, &oh);
+		if (entry->x != scene_output->x || entry->y != scene_output->y ||
+				sw != ow || sh != oh) {
+			wlr_output_state_finish(&pending);
+			return SCANOUT_INELIGIBLE;
+		}
 
-	scene_node_get_size(node, &pending.buffer_dst_box.width, &pending.buffer_dst_box.height);
-	transform_output_box(&pending.buffer_dst_box, data);
+		pending.buffer_dst_box.x = 0;
+		pending.buffer_dst_box.y = 0;
+		pending.buffer_dst_box.width = scene_output->output->width;
+		pending.buffer_dst_box.height = scene_output->output->height;
+	} else {
+		pending.buffer_dst_box.x = entry->x - scene_output->x;
+		pending.buffer_dst_box.y = entry->y - scene_output->y;
+
+		scene_node_get_size(node, &pending.buffer_dst_box.width, &pending.buffer_dst_box.height);
+		transform_output_box(&pending.buffer_dst_box, data);
+	}
 
 	struct wlr_buffer *wlr_buffer = buffer->buffer;
 	struct wlr_client_buffer *client_buffer = wlr_client_buffer_get(wlr_buffer);
@@ -2196,6 +2242,7 @@ static enum scene_direct_scanout_result scene_entry_try_direct_scanout(
 	}
 
 	wlr_output_state_set_buffer(&pending, wlr_buffer);
+	pending.buffer_transform = plane_transform;
 	if (buffer->wait_timeline != NULL) {
 		wlr_output_state_set_wait_timeline(&pending, buffer->wait_timeline, buffer->wait_point);
 	}
@@ -2419,6 +2466,15 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
 		}
 
 		render_data.transform = state->transform;
+	}
+
+	if (output_offload_transform(output)) {
+		render_data.transform = WL_OUTPUT_TRANSFORM_NORMAL;
+		state->buffer_transform = output->transform;
+		state->buffer_dst_box = (struct wlr_box){
+			.width = output->width,
+			.height = output->height,
+		};
 	}
 
 	if (state->committed & WLR_OUTPUT_STATE_SCALE) {

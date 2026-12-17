@@ -92,6 +92,9 @@ void wlr_output_add_software_cursors_to_render_pass(struct wlr_output *output,
 		struct wlr_render_pass *render_pass, const pixman_region32_t *damage) {
 	int width, height;
 	wlr_output_transformed_resolution(output, &width, &height);
+	// an offloaded transform leaves the render buffer unrotated
+	enum wl_output_transform transform = output_offload_transform(output) ?
+		WL_OUTPUT_TRANSFORM_NORMAL : output->transform;
 
 	struct wlr_output_cursor *cursor;
 	wl_list_for_each(cursor, &output->cursors, link) {
@@ -108,7 +111,7 @@ void wlr_output_add_software_cursors_to_render_pass(struct wlr_output *output,
 		struct wlr_box box;
 		output_cursor_get_box(cursor, &box);
 		wlr_box_transform(&box, &box,
-			wlr_output_transform_invert(output->transform), width, height);
+			wlr_output_transform_invert(transform), width, height);
 
 		pixman_region32_t cursor_damage;
 		pixman_region32_init_rect(&cursor_damage,
@@ -127,7 +130,7 @@ void wlr_output_add_software_cursors_to_render_pass(struct wlr_output *output,
 			.src_box = cursor->src_box,
 			.dst_box = box,
 			.clip = &cursor_damage,
-			.transform = output->transform,
+			.transform = transform,
 		});
 
 		pixman_region32_fini(&cursor_damage);

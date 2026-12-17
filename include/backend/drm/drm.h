@@ -18,6 +18,7 @@
 struct wlr_drm_viewport {
 	struct wlr_fbox src_box;
 	struct wlr_box dst_box;
+	enum wl_output_transform transform;
 };
 
 struct wlr_drm_plane {
@@ -116,6 +117,9 @@ struct wlr_drm_backend {
 
 	struct wl_list fbs; // wlr_drm_fb.link
 	struct wl_list connectors; // wlr_drm_connector.link
+
+	// -errno of the last drmModeAtomicCommit(), 0 when it succeeded
+	int last_commit_error;
 
 	struct wl_list page_flips; // wlr_drm_page_flip.link
 

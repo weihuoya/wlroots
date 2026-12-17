@@ -511,6 +511,13 @@ static void test_nodes_in_box_early_exit(void) {
 	wlr_scene_node_destroy(&scene->tree.node);
 }
 
+static void test_surface_scale_hint(void) {
+	assert(scene_surface_scale_with_hint(1.0, 1.0) == 1.0);
+	assert(scene_surface_scale_with_hint(1.0, 0.5) == 0.5);
+	assert(scene_surface_scale_with_hint(2.0, 0.75) == 1.5);
+	assert(scene_surface_scale_with_hint(1.0, 0.001) == 1.0 / 120.0);
+}
+
 int main(void) {
 #ifdef NDEBUG
 	fprintf(stderr, "NDEBUG must be disabled for tests\n");
@@ -533,6 +540,7 @@ int main(void) {
 	test_nodes_in_box_subtree();
 	test_nodes_in_box_disabled();
 	test_nodes_in_box_early_exit();
+	test_surface_scale_hint();
 
 	return 0;
 }

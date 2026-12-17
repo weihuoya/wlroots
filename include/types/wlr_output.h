@@ -6,6 +6,11 @@
 
 void output_pending_resolution(struct wlr_output *output,
 	const struct wlr_output_state *state, int *width, int *height);
+bool output_offload_transform(struct wlr_output *output);
+bool output_rotate_plane_fits(struct wlr_output *output,
+	enum wl_output_transform transform, int lines);
+void output_offload_transform_failed(struct wlr_output *output);
+void output_offload_transform_changed(struct wlr_output *output);
 bool output_pending_enabled(struct wlr_output *output,
 	const struct wlr_output_state *state);
 const struct wlr_output_image_description *output_pending_image_description(

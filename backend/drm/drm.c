@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <drm_fourcc.h>
 #include <drm_mode.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <stdint.h>
@@ -712,6 +713,17 @@ static void drm_connector_state_init(struct wlr_drm_connector_state *state,
 			state->primary_viewport = primary->viewport;
 		}
 
+		if (output_offload_transform(&conn->output) && state->primary_fb != NULL) {
+			state->primary_viewport.src_box = (struct wlr_fbox){
+				.width = state->primary_fb->wlr_buf->width,
+				.height = state->primary_fb->wlr_buf->height,
+			};
+			state->primary_viewport.dst_box = (struct wlr_box){
+				.width = conn->output.width,
+				.height = conn->output.height,
+			};
+		}
+
 		if (conn->cursor_enabled) {
 			struct wlr_drm_plane *cursor = conn->crtc->cursor;
 			assert(cursor != NULL);
@@ -798,6 +810,7 @@ static bool drm_connector_state_update_primary_fb(struct wlr_drm_connector *conn
 
 	output_state_get_buffer_src_box(state->base, &state->primary_viewport.src_box);
 	output_state_get_buffer_dst_box(state->base, &state->primary_viewport.dst_box);
+	state->primary_viewport.transform = state->base->buffer_transform;
 
 	return true;
 }
@@ -912,7 +925,7 @@ static bool drm_connector_prepare(struct wlr_drm_connector_state *conn_state, bo
 		}
 
 		if (conn_state->base->tearing_page_flip && !conn->backend->supports_tearing_page_flips) {
-			wlr_log(WLR_ERROR, "Attempted to submit a tearing page flip to an unsupported backend!");
+			wlr_drm_conn_log(conn, WLR_DEBUG, "Attempted to submit a tearing page flip to an unsupported backend");
 			return false;
 		}
 	}
@@ -1011,7 +1024,17 @@ static bool drm_connector_commit_state(struct wlr_drm_connector *conn,
 		flags |= DRM_MODE_PAGE_FLIP_ASYNC;
 	}
 
+	drm->last_commit_error = 0;
 	ok = drm_commit(drm, &pending_dev, flags, test_only);
+
+	if (!ok && conn->output.offload_transform_supported &&
+			!pending.base->tearing_page_flip &&
+			drm->last_commit_error != -EBUSY &&
+			drm->last_commit_error != -EAGAIN &&
+			pending.primary_viewport.transform != WL_OUTPUT_TRANSFORM_NORMAL &&
+			(!test_only || output_offload_transform(&conn->output))) {
+		output_offload_transform_failed(&conn->output);
+	}
 
 out:
 	drm_connector_state_finish(&pending);
@@ -1703,6 +1726,7 @@ static bool connect_drm_connector(struct wlr_drm_connector *wlr_conn,
 	free(current_modeinfo);
 
 	wlr_output_init(output, &drm->backend, &output_impl, drm->session->event_loop, &state);
+	output->offload_transform_supported = drm->iface == &atomic_iface;
 	wlr_output_state_finish(&state);
 
 	// fill out the modes

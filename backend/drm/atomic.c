@@ -52,6 +52,7 @@ static bool atomic_commit(drmModeAtomicReq *req, struct wlr_drm_backend *drm,
 		const struct wlr_drm_device_state *state,
 		struct wlr_drm_page_flip *page_flip, uint32_t flags) {
 	int ret = drmModeAtomicCommit(drm->fd, req, flags, page_flip);
+	drm->last_commit_error = ret;
 	if (ret != 0) {
 		enum wlr_log_importance log_level = WLR_ERROR;
 		if (flags & DRM_MODE_ATOMIC_TEST_ONLY) {
@@ -490,7 +491,8 @@ uint64_t to_fp16(double v) {
 
 static bool set_plane_props(drmModeAtomicReq *req, struct wlr_drm_backend *drm,
 		struct wlr_drm_plane *plane, struct wlr_drm_fb *fb, uint32_t crtc_id,
-		const struct wlr_box *dst_box, const struct wlr_fbox *src_box) {
+		const struct wlr_box *dst_box, const struct wlr_fbox *src_box,
+		enum wl_output_transform transform) {
 	uint32_t id = plane->id;
 	const struct wlr_drm_plane_props *props = &plane->props;
 
@@ -499,7 +501,7 @@ static bool set_plane_props(drmModeAtomicReq *req, struct wlr_drm_backend *drm,
 		return false;
 	}
 
-	return atomic_add(req, id, props->src_x, to_fp16(src_box->x)) &&
+	bool ok = atomic_add(req, id, props->src_x, to_fp16(src_box->x)) &&
 		atomic_add(req, id, props->src_y, to_fp16(src_box->y)) &&
 		atomic_add(req, id, props->src_w, to_fp16(src_box->width)) &&
 		atomic_add(req, id, props->src_h, to_fp16(src_box->height)) &&
@@ -509,6 +511,36 @@ static bool set_plane_props(drmModeAtomicReq *req, struct wlr_drm_backend *drm,
 		atomic_add(req, id, props->crtc_y, dst_box->y) &&
 		atomic_add(req, id, props->crtc_w, dst_box->width) &&
 		atomic_add(req, id, props->crtc_h, dst_box->height);
+	if (!ok) {
+		return false;
+	}
+
+	if (props->rotation != 0) {
+		uint64_t rotation = DRM_MODE_ROTATE_0;
+		switch (transform) {
+		case WL_OUTPUT_TRANSFORM_NORMAL:
+			rotation = DRM_MODE_ROTATE_0;
+			break;
+		case WL_OUTPUT_TRANSFORM_90:
+			rotation = DRM_MODE_ROTATE_90;
+			break;
+		case WL_OUTPUT_TRANSFORM_180:
+			rotation = DRM_MODE_ROTATE_180;
+			break;
+		case WL_OUTPUT_TRANSFORM_270:
+			rotation = DRM_MODE_ROTATE_270;
+			break;
+		default:
+			return false;
+		}
+		if (!atomic_add(req, id, props->rotation, rotation)) {
+			return false;
+		}
+	} else if (transform != WL_OUTPUT_TRANSFORM_NORMAL) {
+		return false;
+	}
+
+	return true;
 }
 
 bool drm_atomic_connector_set_props(drmModeAtomicReq *req,
@@ -576,28 +608,36 @@ static bool set_plane_in_fence_fd(drmModeAtomicReq *req,
 }
 
 static bool set_primary_plane_props(drmModeAtomicReq *req,
-		struct wlr_drm_connector_state *state) {
+		struct wlr_drm_connector_state *state, bool modeset) {
 	struct wlr_drm_connector *conn = state->connector;
 	struct wlr_drm_crtc *crtc = conn->crtc;
 	struct wlr_drm_plane *plane = crtc->primary;
 	bool ok = true;
 
-	ok = ok && set_plane_props(req, conn->backend, plane, state->primary_fb, crtc->id,
-		&state->primary_viewport.dst_box, &state->primary_viewport.src_box);
-	if (plane->props.color_encoding != 0) {
-		ok = ok && atomic_add(req, plane->id,
-			plane->props.color_encoding, state->primary_color_encoding);
-	}
-	if (plane->props.color_range != 0) {
-		ok = ok && atomic_add(req, plane->id,
-			plane->props.color_range, state->primary_color_range);
-	}
-	if (plane->props.fb_damage_clips != 0) {
-		ok = ok && atomic_add(req, plane->id,
-			plane->props.fb_damage_clips, state->fb_damage_clips);
-	}
-	if (state->primary_in_fence_fd >= 0) {
-		ok = ok && set_plane_in_fence_fd(req, plane, state->primary_in_fence_fd);
+	// Re-submitting the on-screen buffer would make the kernel rotate it again
+	bool primary_unchanged = !modeset &&
+		!(state->base->committed & WLR_OUTPUT_STATE_BUFFER) &&
+		crtc->primary->queued_fb == NULL &&
+		state->primary_fb == crtc->primary->current_fb;
+	if (!primary_unchanged) {
+		ok = ok && set_plane_props(req, conn->backend, plane, state->primary_fb, crtc->id,
+			&state->primary_viewport.dst_box, &state->primary_viewport.src_box,
+			state->primary_viewport.transform);
+		if (plane->props.color_encoding != 0) {
+			ok = ok && atomic_add(req, plane->id,
+				plane->props.color_encoding, state->primary_color_encoding);
+		}
+		if (plane->props.color_range != 0) {
+			ok = ok && atomic_add(req, plane->id,
+				plane->props.color_range, state->primary_color_range);
+		}
+		if (plane->props.fb_damage_clips != 0) {
+			ok = ok && atomic_add(req, plane->id,
+				plane->props.fb_damage_clips, state->fb_damage_clips);
+		}
+		if (state->primary_in_fence_fd >= 0) {
+			ok = ok && set_plane_in_fence_fd(req, plane, state->primary_in_fence_fd);
+		}
 	}
 
 	return ok;
@@ -626,7 +666,7 @@ static bool set_cursor_plane_props(drmModeAtomicReq *req,
 		.height = state->cursor_fb->wlr_buf->height,
 	};
 	ok = ok && set_plane_props(req, conn->backend, plane, state->cursor_fb,
-		crtc->id, &cursor_dst, &cursor_src);
+		crtc->id, &cursor_dst, &cursor_src, WL_OUTPUT_TRANSFORM_NORMAL);
 	if (conn->backend->has_cursor_plane_hotspot) {
 		ok = ok && atomic_add(req, plane->id,
 			plane->props.hotspot_x, conn->cursor_hotspot_x);
@@ -647,7 +687,7 @@ static bool atomic_connector_add(drmModeAtomicReq *req,
 	ok = ok && drm_atomic_connector_set_props(req, state, modeset);
 	ok = ok && drm_atomic_crtc_set_props(req, state);
 	if (active) {
-		ok = ok && set_primary_plane_props(req, state);
+		ok = ok && set_primary_plane_props(req, state, modeset);
 		if (crtc->cursor) {
 			ok = ok && set_cursor_plane_props(req, state);
 		}

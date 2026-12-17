@@ -8,6 +8,7 @@
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_output_layer.h>
 #include <wlr/util/log.h>
+#include <wlr/util/transform.h>
 #include "types/wlr_output.h"
 #include "util/env.h"
 #include "util/global.h"
@@ -383,6 +384,12 @@ void wlr_output_init(struct wlr_output *output, struct wlr_backend *backend,
 		wlr_log(WLR_DEBUG, "WLR_NO_HARDWARE_CURSORS set, forcing software cursors");
 	}
 
+	output->offload_transform_enabled = getenv("WLR_OUTPUT_ROTATE_PLANE") != NULL;
+	const char *max_height = getenv("WLR_OUTPUT_ROTATE_PLANE_MAX_HEIGHT");
+	if (max_height != NULL) {
+		output->offload_transform_max_height = atoi(max_height);
+	}
+
 	wlr_addon_set_init(&output->addons);
 
 	wl_list_init(&output->display_destroy.link);
@@ -492,6 +499,50 @@ struct wlr_output_mode *wlr_output_preferred_mode(struct wlr_output *output) {
 	return wl_container_of(output->modes.next, mode, link);
 }
 
+bool output_offload_transform(struct wlr_output *output) {
+	// captures read the committed buffer and expect it in output orientation
+	return output->offload_transform_enabled &&
+		output->offload_transform_supported &&
+		output->transform > WL_OUTPUT_TRANSFORM_NORMAL &&
+		output->transform < WL_OUTPUT_TRANSFORM_FLIPPED &&
+		!output->offload_transform_failed &&
+		output->attach_render_locks == 0 &&
+		// unrotated, the render buffer is output->width lines tall
+		output_rotate_plane_fits(output, output->transform, output->width);
+}
+
+bool output_rotate_plane_fits(struct wlr_output *output,
+		enum wl_output_transform transform, int lines) {
+	// the plane rotates by 90 or 270 degrees only up to this many source lines
+	int max = output->offload_transform_max_height;
+	return max == 0 || !(transform & WL_OUTPUT_TRANSFORM_90) || lines <= max;
+}
+
+void output_offload_transform_failed(struct wlr_output *output) {
+	if (output->offload_transform_failed) {
+		return;
+	}
+	wlr_log(WLR_ERROR, "Output '%s': plane rejected the offloaded transform, "
+		"compositing the rotation instead", output->name);
+	output->offload_transform_failed = true;
+	output_offload_transform_changed(output);
+}
+
+void output_offload_transform_changed(struct wlr_output *output) {
+	// the render buffer changes orientation, redraw everything
+	int width, height;
+	wlr_output_transformed_resolution(output, &width, &height);
+	pixman_region32_t damage;
+	pixman_region32_init_rect(&damage, 0, 0, width, height);
+	struct wlr_output_event_damage event = {
+		.output = output,
+		.damage = &damage,
+	};
+	wl_signal_emit_mutable(&output->events.damage, &event);
+	pixman_region32_fini(&damage);
+	wlr_output_schedule_frame(output);
+}
+
 void output_pending_resolution(struct wlr_output *output,
 		const struct wlr_output_state *state, int *width, int *height) {
 	if (state->committed & WLR_OUTPUT_STATE_MODE) {
@@ -499,16 +550,21 @@ void output_pending_resolution(struct wlr_output *output,
 		case WLR_OUTPUT_STATE_MODE_FIXED:
 			*width = state->mode->width;
 			*height = state->mode->height;
-			return;
+			break;
 		case WLR_OUTPUT_STATE_MODE_CUSTOM:
 			*width = state->custom_mode.width;
 			*height = state->custom_mode.height;
-			return;
+			break;
+		default:
+			abort();
 		}
-		abort();
 	} else {
 		*width = output->width;
 		*height = output->height;
+	}
+
+	if (output_offload_transform(output)) {
+		wlr_output_transform_coords(output->transform, width, height);
 	}
 }
 

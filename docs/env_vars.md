@@ -30,6 +30,10 @@ wlroots reads these environment variables
   this can fix certain modeset failures because of bandwidth restrictions.
 * *WLR_DRM_FORCE_LIBLIFTOFF*: set to 1 to force libliftoff (by default,
   libliftoff is never used)
+* *WLR_OUTPUT_ROTATE_PLANE*: set to 1 to offload supported output rotations to
+  the atomic DRM primary plane. Other backends continue to composite rotations.
+* *WLR_OUTPUT_ROTATE_PLANE_MAX_HEIGHT*: maximum number of source lines supported
+  for 90 and 270 degree plane rotations. By default no limit is applied.
 
 ## Headless backend
 
@@ -68,6 +72,13 @@ wlroots reads these environment variables
   that are advertised as transparent through wlr_scene_buffer_set_opaque_region().
   This can be used to debug issues with clients advertizing bogus opaque regions
   with scene based compositors.
+* *WLR_FULLSCREEN_SCALE_HINT*: multiply the preferred buffer scale of fullscreen
+  toplevels by a finite factor greater than 0 and at most 4. The resulting scale
+  is rounded to 1/120 steps and clamped to a minimum of 1/120.
+* *WLR_FULLSCREEN_SCALE_HINT_FILE*: read scale factors from a file with one
+  `factor [owner-pid [output-name]]` entry per line. An owner PID matches the
+  Wayland client and its descendants. The first matching general entry is used,
+  with an output-specific entry taking precedence.
 
 # Generic
 

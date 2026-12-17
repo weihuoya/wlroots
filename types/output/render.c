@@ -133,11 +133,15 @@ bool output_ensure_buffer(struct wlr_output *output,
 }
 
 void wlr_output_lock_attach_render(struct wlr_output *output, bool lock) {
+	bool offload = output_offload_transform(output);
 	if (lock) {
 		++output->attach_render_locks;
 	} else {
 		assert(output->attach_render_locks > 0);
 		--output->attach_render_locks;
+	}
+	if (output_offload_transform(output) != offload) {
+		output_offload_transform_changed(output);
 	}
 	wlr_log(WLR_DEBUG, "%s direct scan-out on output '%s' (locks: %d)",
 		lock ? "Disabling" : "Enabling", output->name,

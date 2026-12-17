@@ -1,5 +1,10 @@
 #include <assert.h>
+#include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+#include <wayland-server-core.h>
 #include <wlr/types/wlr_alpha_modifier_v1.h>
 #include <wlr/types/wlr_color_management_v1.h>
 #include <wlr/types/wlr_color_representation_v1.h>
@@ -10,6 +15,7 @@
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_presentation_time.h>
 #include <wlr/types/wlr_single_pixel_buffer_v1.h>
+#include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/util/transform.h>
 #include "types/wlr_scene.h"
 
@@ -28,6 +34,140 @@ static double get_surface_preferred_buffer_scale(struct wlr_surface *surface) {
 		}
 	}
 	return scale;
+}
+
+#define FULLSCREEN_SCALE_HINT_MAX 4.0
+
+static bool pid_descends_from(pid_t pid, pid_t ancestor) {
+	for (int depth = 0; depth < 64 && pid > 1; depth++) {
+		if (pid == ancestor) {
+			return true;
+		}
+		char path[64];
+		snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+		FILE *f = fopen(path, "r");
+		if (f == NULL) {
+			return false;
+		}
+		char buf[512];
+		size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+		fclose(f);
+		buf[n] = '\0';
+		/* "<pid> (<comm>) <state> <ppid> ...", comm may contain spaces */
+		char *end = strrchr(buf, ')');
+		int ppid = 0;
+		if (end == NULL || sscanf(end + 1, " %*c %d", &ppid) != 1) {
+			return false;
+		}
+		pid = (pid_t)ppid;
+	}
+	return false;
+}
+
+static double fullscreen_scale_hint(struct wlr_surface *surface,
+		struct wlr_output *output) {
+	double factor = 0.0;
+	const char *env = getenv("WLR_FULLSCREEN_SCALE_HINT");
+	if (env != NULL) {
+		char *end;
+		factor = strtod(env, &end);
+		if (end == env || *end != '\0') {
+			factor = 0.0;
+		}
+	}
+	const char *path = getenv("WLR_FULLSCREEN_SCALE_HINT_FILE");
+	FILE *f = path != NULL ? fopen(path, "r") : NULL;
+	if (f != NULL) {
+		pid_t client = 0;
+		wl_client_get_credentials(wl_resource_get_client(surface->resource),
+			&client, NULL, NULL);
+		bool found = false;
+		char line[128];
+		while (fgets(line, sizeof(line), f) != NULL) {
+			double file_factor = 0.0;
+			int owner = 0;
+			char name[64];
+			int n = sscanf(line, "%lf %d %63s", &file_factor, &owner, name);
+			if (n < 1 || (n >= 2 && owner > 0 &&
+					!pid_descends_from(client, (pid_t)owner))) {
+				continue;
+			}
+			if (n == 3) {
+				if (strcmp(name, output->name) == 0) {
+					factor = file_factor;
+					break;
+				}
+			} else if (!found) {
+				factor = file_factor;
+				found = true;
+			}
+		}
+		fclose(f);
+	}
+	if (!isfinite(factor) || factor <= 0.0 || factor > FULLSCREEN_SCALE_HINT_MAX) {
+		return 0.0;
+	}
+	return factor;
+}
+
+static bool scene_surface_is_fullscreen(struct wlr_scene_surface *surface) {
+	struct wlr_xdg_toplevel *toplevel =
+		wlr_xdg_toplevel_try_from_wlr_surface(surface->surface);
+	if (toplevel != NULL) {
+		return toplevel->current.fullscreen;
+	}
+
+#if WLR_HAS_XWAYLAND
+	struct wlr_xwayland_surface *xsurface =
+		wlr_xwayland_surface_try_from_wlr_surface(surface->surface);
+	if (xsurface != NULL) {
+		return xsurface->fullscreen;
+	}
+#endif
+
+	return false;
+}
+
+static bool scene_surface_fills_output(struct wlr_scene_surface *surface,
+		struct wlr_output *output) {
+	struct wlr_scene_buffer *buffer = surface->buffer;
+	int width = 0, height = 0;
+	if (buffer->dst_width > 0 && buffer->dst_height > 0) {
+		width = buffer->dst_width;
+		height = buffer->dst_height;
+	} else if (buffer->buffer != NULL) {
+		width = buffer->buffer->width;
+		height = buffer->buffer->height;
+		wlr_output_transform_coords(buffer->transform, &width, &height);
+	}
+	int out_width, out_height;
+	wlr_output_effective_resolution(output, &out_width, &out_height);
+	return width > 0 && width == out_width && height == out_height;
+}
+
+double scene_surface_scale_with_hint(double scale, double factor) {
+	/* round to the protocol's 1/120 steps so float noise can't bump ceil(scale) */
+	scale = round(scale * factor * 120.0) / 120.0;
+	return fmax(scale, 1.0 / 120.0);
+}
+
+static void scene_surface_update_scale(struct wlr_scene_surface *surface) {
+	struct wlr_scene_output *primary = surface->buffer->primary_output;
+	if (primary == NULL) {
+		return;
+	}
+	double scale = get_surface_preferred_buffer_scale(surface->surface);
+	if (scene_surface_is_fullscreen(surface) &&
+			scene_surface_fills_output(surface, primary->output)) {
+		double factor = fullscreen_scale_hint(surface->surface, primary->output);
+		if (factor > 0.0) {
+			scale = scene_surface_scale_with_hint(scale, factor);
+		}
+	}
+	wlr_fractional_scale_v1_notify_scale(surface->surface, scale);
+	wlr_surface_set_preferred_buffer_scale(surface->surface, ceil(scale));
+	wlr_surface_set_preferred_buffer_transform(surface->surface,
+		primary->output->transform);
 }
 
 // Output used for frame pacing (surface frame callbacks, presentation
@@ -149,9 +289,7 @@ static void handle_scene_buffer_outputs_update(
 		wlr_surface_send_enter(surface->surface, event->active[i]->output);
 	}
 
-	double scale = get_surface_preferred_buffer_scale(surface->surface);
-	wlr_fractional_scale_v1_notify_scale(surface->surface, scale);
-	wlr_surface_set_preferred_buffer_scale(surface->surface, ceil(scale));
+	scene_surface_update_scale(surface);
 
 	if (scene->color_manager_v1 != NULL) {
 		struct wlr_image_description_v1_data img_desc = {0};
@@ -316,6 +454,9 @@ static void surface_reconfigure(struct wlr_scene_surface *scene_surface) {
 		}
 	}
 
+	/* going fullscreen resizes the surface without changing its outputs */
+	bool resized = scene_buffer->dst_width != width || scene_buffer->dst_height != height;
+
 	wlr_scene_buffer_set_opaque_region(scene_buffer, &opaque);
 	wlr_scene_buffer_set_source_box(scene_buffer, &src_box);
 	wlr_scene_buffer_set_dest_size(scene_buffer, width, height);
@@ -364,6 +505,10 @@ static void surface_reconfigure(struct wlr_scene_surface *scene_surface) {
 	}
 
 	pixman_region32_fini(&opaque);
+
+	if (resized) {
+		scene_surface_update_scale(scene_surface);
+	}
 }
 
 static void handle_scene_surface_surface_commit(
