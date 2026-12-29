@@ -365,6 +365,7 @@ static struct wlr_xwayland_surface *xwayland_surface_create(
 	wl_signal_init(&surface->events.grab_focus);
 	wl_signal_init(&surface->events.map_request);
 	wl_signal_init(&surface->events.ping_timeout);
+	wl_signal_init(&surface->events.set_fullscreen);
 
 	xcb_get_geometry_reply_t *geometry_reply =
 		xcb_get_geometry_reply(xwm->xcb_conn, geometry_cookie, NULL);
@@ -806,6 +807,7 @@ static void xwayland_surface_destroy(struct wlr_xwayland_surface *xsurface) {
 	assert(wl_list_empty(&xsurface->events.grab_focus.listener_list));
 	assert(wl_list_empty(&xsurface->events.map_request.listener_list));
 	assert(wl_list_empty(&xsurface->events.ping_timeout.listener_list));
+	assert(wl_list_empty(&xsurface->events.set_fullscreen.listener_list));
 
 	if (xsurface == xsurface->xwm->focus_surface) {
 		xwm_surface_activate(xsurface->xwm, NULL);
@@ -1277,8 +1279,11 @@ static void read_surface_net_wm_state(struct wlr_xwm *xwm,
 		}
 	}
 
+	bool fullscreen = states & STATE_FULLSCREEN;
+	bool fullscreen_changed = xsurface->fullscreen != fullscreen;
+
 	xsurface->modal = states & STATE_MODAL;
-	xsurface->fullscreen = states & STATE_FULLSCREEN;
+	xsurface->fullscreen = fullscreen;
 	xsurface->maximized_vert = states & STATE_MAXIMIZED_VERT;
 	xsurface->maximized_horz = states & STATE_MAXIMIZED_HORZ;
 	xsurface->minimized = states & STATE_MINIMIZED;
@@ -1289,6 +1294,10 @@ static void read_surface_net_wm_state(struct wlr_xwm *xwm,
 	xsurface->above = states & STATE_ABOVE;
 	xsurface->below = states & STATE_BELOW;
 	xsurface->demands_attention = states & STATE_DEMANDS_ATTENTION;
+
+	if (fullscreen_changed) {
+		wl_signal_emit_mutable(&xsurface->events.set_fullscreen, NULL);
+	}
 }
 
 char *xwm_get_atom_name(struct wlr_xwm *xwm, xcb_atom_t atom) {
@@ -1945,6 +1954,7 @@ static void xwm_handle_net_wm_state_message(struct wlr_xwm *xwm,
 	// all other values are set to 0
 
 	if (fullscreen != xsurface->fullscreen) {
+		wl_signal_emit_mutable(&xsurface->events.set_fullscreen, NULL);
 		wl_signal_emit_mutable(&xsurface->events.request_fullscreen, NULL);
 	}
 
@@ -3038,9 +3048,13 @@ void wlr_xwayland_surface_set_maximized(struct wlr_xwayland_surface *surface,
 
 void wlr_xwayland_surface_set_fullscreen(struct wlr_xwayland_surface *surface,
 		bool fullscreen) {
+	bool changed = surface->fullscreen != fullscreen;
 	surface->fullscreen = fullscreen;
 	xsurface_set_net_wm_state(surface);
 	xwm_schedule_flush(surface->xwm);
+	if (changed) {
+		wl_signal_emit_mutable(&surface->events.set_fullscreen, NULL);
+	}
 }
 
 void wlr_xwayland_surface_set_sticky(struct wlr_xwayland_surface *surface, bool sticky) {

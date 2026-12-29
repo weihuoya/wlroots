@@ -140,6 +140,10 @@ struct wlr_scene_surface {
 		struct wl_listener frame_done;
 		struct wl_listener surface_destroy;
 		struct wl_listener surface_commit;
+		struct wl_listener xwayland_destroy;
+		struct wl_listener xwayland_fullscreen;
+
+		bool scale_hint_fullscreen;
 	} WLR_PRIVATE;
 };
 
@@ -224,6 +228,28 @@ struct wlr_scene_buffer {
 	} WLR_PRIVATE;
 };
 
+struct wlr_scene_output_direct_scanout_test {
+	bool valid;
+	uint32_t buffer_format;
+	uint64_t buffer_modifier;
+	int buffer_width, buffer_height;
+	uint32_t buffer_num_planes;
+	uint32_t buffer_stride[WLR_DMABUF_MAX_PLANES];
+	uint32_t buffer_offset[WLR_DMABUF_MAX_PLANES];
+	struct wlr_fbox src_box;
+	struct wlr_box dst_box;
+	enum wl_output_transform buffer_transform;
+	enum wlr_color_encoding color_encoding;
+	enum wlr_color_range color_range;
+	bool tearing_page_flip;
+	bool allow_reconfiguration;
+	bool offload_transform_failed;
+	int32_t output_width, output_height;
+	enum wl_output_transform output_transform;
+	float output_scale;
+	uint32_t output_render_format;
+};
+
 /** A viewport for an output in the scene-graph */
 struct wlr_scene_output {
 	struct wlr_output *output;
@@ -273,6 +299,9 @@ struct wlr_scene_output {
 		uint64_t in_point;
 		struct wlr_drm_syncobj_timeline *out_timeline;
 		uint64_t out_point;
+
+		struct wlr_scene_output_direct_scanout_test direct_scanout_test;
+		struct wlr_scene_output_direct_scanout_test direct_scanout_test_failed;
 	} WLR_PRIVATE;
 };
 
@@ -592,6 +621,15 @@ struct wlr_scene_output *wlr_scene_output_create(struct wlr_scene *scene,
  * Destroy a scene-graph output.
  */
 void wlr_scene_output_destroy(struct wlr_scene_output *scene_output);
+
+/**
+ * Invalidate a cached successful direct scan-out test for the output.
+ *
+ * This is called automatically by wlr_scene_output_commit() when committing
+ * fails. Compositors that commit the state built by wlr_scene_output_build_state()
+ * themselves should call this function after a failed direct scan-out commit.
+ */
+void wlr_scene_output_invalidate_direct_scanout(struct wlr_scene_output *scene_output);
 /**
  * Set the output's position in the scene-graph.
  */

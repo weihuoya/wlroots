@@ -48,7 +48,10 @@ static void convert_pixman_box_to_vk_rect(const pixman_box32_t *box, VkRect2D *r
 }
 
 static float color_to_linear(float non_linear) {
-	return pow(non_linear, 2.2);
+	if (non_linear <= 0.04045) {
+		return non_linear / 12.92;
+	}
+	return powf((non_linear + 0.055) / 1.055, 2.4);
 }
 
 static float color_to_linear_premult(float non_linear, float alpha) {
@@ -90,6 +93,13 @@ static void render_pass_destroy(struct wlr_vk_render_pass *pass) {
 
 static bool render_pass_wait_render_buffer(struct wlr_vk_render_pass *pass,
 		VkSemaphoreSubmitInfoKHR *render_wait, uint32_t *render_wait_len_ptr) {
+	if (pass->render_buffer->last_timeline_point != 0) {
+		// The buffer hasn't been released since our last render, so wait on
+		// that render's timeline point instead of exporting and importing its
+		// DMA-BUF fence.
+		return true;
+	}
+
 	int sync_file_fds[WLR_DMABUF_MAX_PLANES];
 	for (size_t i = 0; i < WLR_DMABUF_MAX_PLANES; i++) {
 		sync_file_fds[i] = -1;
@@ -127,7 +137,7 @@ static bool unwrap_color_transform(struct wlr_color_transform *transform,
 		float matrix[static 9], enum wlr_color_transfer_function *tf) {
 	if (transform == NULL) {
 		wlr_matrix_identity(matrix);
-		*tf = WLR_COLOR_TRANSFER_FUNCTION_GAMMA22;
+		*tf = WLR_COLOR_TRANSFER_FUNCTION_SRGB;
 		return true;
 	}
 	struct wlr_color_transform_inverse_eotf *eotf;
@@ -205,7 +215,7 @@ static bool render_pass_submit(struct wlr_render_pass *wlr_pass) {
 		pack_proj_matrix(final_matrix, vert_pcr_data.proj_packed);
 
 		float matrix[9];
-		enum wlr_color_transfer_function tf = WLR_COLOR_TRANSFER_FUNCTION_GAMMA22;
+		enum wlr_color_transfer_function tf = WLR_COLOR_TRANSFER_FUNCTION_SRGB;
 		bool need_lut = false;
 		size_t dim = 1;
 		struct wlr_vk_color_transform *transform = NULL;
@@ -499,11 +509,15 @@ static bool render_pass_submit(struct wlr_render_pass *wlr_pass) {
 	};
 
 	VkSemaphoreSubmitInfoKHR stage_wait;
-	if (renderer->stage.last_timeline_point > 0) {
+	uint64_t stage_wait_point = renderer->stage.last_timeline_point;
+	if (render_buffer->last_timeline_point > stage_wait_point) {
+		stage_wait_point = render_buffer->last_timeline_point;
+	}
+	if (stage_wait_point > 0) {
 		stage_wait = (VkSemaphoreSubmitInfoKHR){
 			.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO_KHR,
 			.semaphore = renderer->timeline_semaphore,
-			.value = renderer->stage.last_timeline_point,
+			.value = stage_wait_point,
 			.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR,
 		};
 
@@ -577,6 +591,7 @@ static bool render_pass_submit(struct wlr_render_pass *wlr_pass) {
 	if (pass->two_pass) {
 		render_buffer->two_pass.blend_transitioned = true;
 	}
+	render_buffer->last_timeline_point = render_timeline_point;
 
 	free(render_wait);
 
@@ -799,7 +814,7 @@ static void render_pass_add_texture(struct wlr_render_pass *wlr_pass,
 
 	enum wlr_color_transfer_function tf = options->transfer_function;
 	if (tf == 0) {
-		tf = WLR_COLOR_TRANSFER_FUNCTION_GAMMA22;
+		tf = WLR_COLOR_TRANSFER_FUNCTION_SRGB;
 	}
 
 	bool srgb_image_view = false;
@@ -1202,7 +1217,7 @@ struct wlr_vk_render_pass *vulkan_begin_render_pass(struct wlr_vk_renderer *rend
 		}
 	} else {
 		// This is the default when unspecified
-		inv_eotf = WLR_COLOR_TRANSFER_FUNCTION_GAMMA22;
+		inv_eotf = WLR_COLOR_TRANSFER_FUNCTION_SRGB;
 	}
 
 	bool using_linear_pathway = inv_eotf == WLR_COLOR_TRANSFER_FUNCTION_EXT_LINEAR;

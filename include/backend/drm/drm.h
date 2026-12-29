@@ -18,6 +18,7 @@
 struct wlr_drm_viewport {
 	struct wlr_fbox src_box;
 	struct wlr_box dst_box;
+	enum wl_output_transform transform;
 };
 
 struct wlr_drm_plane {
@@ -78,6 +79,8 @@ struct wlr_drm_crtc {
 	bool own_mode_id;
 	uint32_t mode_id;
 	uint32_t gamma_lut;
+	size_t gamma_lut_size;
+	bool gamma_lut_size_loaded;
 
 	// Legacy only
 	int legacy_gamma_size;
@@ -117,6 +120,11 @@ struct wlr_drm_backend {
 	struct wl_list fbs; // wlr_drm_fb.link
 	struct wl_list connectors; // wlr_drm_connector.link
 
+	// -errno of the last drmModeAtomicCommit(), 0 when it succeeded
+	int last_commit_error;
+
+	drmModeAtomicReq *atomic_req;
+
 	struct wl_list page_flips; // wlr_drm_page_flip.link
 
 	/* Only initialized on multi-GPU setups */
@@ -153,6 +161,7 @@ struct wlr_drm_connector_state {
 	struct wlr_drm_fb *primary_fb;
 	struct wlr_drm_viewport primary_viewport;
 	struct wlr_drm_fb *cursor_fb;
+	bool cursor_plane_enabled; // whether this commit enables the cursor plane
 
 	struct wlr_drm_syncobj_timeline *wait_timeline;
 	uint64_t wait_point;
@@ -210,6 +219,8 @@ struct wlr_drm_connector {
 	struct wlr_drm_connector_props props;
 
 	bool cursor_enabled;
+	// Last committed atomic cursor plane state, tracked by atomic_iface
+	bool cursor_plane_enabled;
 	int cursor_x, cursor_y;
 	int cursor_width, cursor_height;
 	int cursor_hotspot_x, cursor_hotspot_y;

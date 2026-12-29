@@ -58,6 +58,7 @@ static bool test_swapchain(struct wlr_output *output,
 	struct wlr_output_state copy = *state;
 	copy.committed |= WLR_OUTPUT_STATE_BUFFER;
 	copy.buffer = buffer;
+	output_state_apply_offload_transform(output, &copy);
 	bool ok = wlr_output_test_state(output, &copy);
 	wlr_buffer_unlock(buffer);
 	return ok;
@@ -72,7 +73,7 @@ bool wlr_output_configure_primary_swapchain(struct wlr_output *output,
 	}
 
 	int width, height;
-	output_pending_resolution(output, state, &width, &height);
+	output_pending_buffer_size(output, state, &width, &height);
 
 	uint32_t format = output->render_format;
 	if (state->committed & WLR_OUTPUT_STATE_RENDER_FORMAT) {
@@ -95,6 +96,11 @@ bool wlr_output_configure_primary_swapchain(struct wlr_output *output,
 
 	wlr_log(WLR_DEBUG, "Testing swapchain for output '%s'", output->name);
 	if (!test_swapchain(output, swapchain, state)) {
+		if (output_state_offload_transform(output, state)) {
+			wlr_swapchain_destroy(swapchain);
+			output_offload_transform_failed(output);
+			return wlr_output_configure_primary_swapchain(output, state, swapchain_ptr);
+		}
 		wlr_log(WLR_DEBUG, "Output test failed on '%s', retrying without modifiers",
 			output->name);
 		wlr_swapchain_destroy(swapchain);

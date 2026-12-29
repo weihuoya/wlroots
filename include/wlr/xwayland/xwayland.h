@@ -259,6 +259,7 @@ struct wlr_xwayland_surface {
 		/* can be used to set initial maximized/fullscreen geometry */
 		struct wl_signal map_request;
 		struct wl_signal ping_timeout;
+		struct wl_signal set_fullscreen;
 	} events;
 
 	void *data;

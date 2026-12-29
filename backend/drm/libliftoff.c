@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <fcntl.h>
 #include <libliftoff.h>
 #include <stdio.h>
@@ -461,10 +462,16 @@ static bool commit(struct wlr_drm_backend *drm,
 		}
 	}
 
-	ok = drmModeAtomicCommit(drm->fd, req, flags, page_flip) == 0;
+	int ret = drmModeAtomicCommit(drm->fd, req, flags, page_flip);
+	ok = ret == 0;
+	drm->last_commit_error = ret == -1 ? -errno : ret;
 	if (!ok) {
-		wlr_log_errno(test_only ? WLR_DEBUG : WLR_ERROR,
-			"Atomic commit failed");
+		enum wlr_log_importance log_level = WLR_ERROR;
+		if (test_only || drm->last_commit_error == -EBUSY ||
+				drm->last_commit_error == -EAGAIN) {
+			log_level = WLR_DEBUG;
+		}
+		wlr_log_errno(log_level, "Atomic commit failed");
 	}
 
 out:
@@ -485,7 +492,8 @@ out:
 
 	uint32_t *fb_damage_clips_ptr;
 	wl_array_for_each(fb_damage_clips_ptr, &fb_damage_clips_arr) {
-		if (drmModeDestroyPropertyBlob(drm->fd, *fb_damage_clips_ptr) != 0) {
+		if (*fb_damage_clips_ptr != 0 &&
+				drmModeDestroyPropertyBlob(drm->fd, *fb_damage_clips_ptr) != 0) {
 			wlr_log_errno(WLR_ERROR, "Failed to destroy FB_DAMAGE_CLIPS property blob");
 		}
 	}

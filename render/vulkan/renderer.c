@@ -717,8 +717,18 @@ static void finish_render_buffer_out(struct wlr_vk_render_buffer_out *out,
 	vkDestroyImageView(dev, out->image_view, NULL);
 }
 
+static void handle_render_buffer_release(struct wl_listener *listener,
+		void *data) {
+	struct wlr_vk_render_buffer *buffer =
+		wl_container_of(listener, buffer, buffer_release);
+	// After the buffer is fully unlocked, external users may write to it and
+	// attach new DMA-BUF fences before it is locked again.
+	buffer->last_timeline_point = 0;
+}
+
 static void destroy_render_buffer(struct wlr_vk_render_buffer *buffer) {
 	wl_list_remove(&buffer->link);
+	wl_list_remove(&buffer->buffer_release.link);
 	wlr_addon_finish(&buffer->addon);
 
 	VkDevice dev = buffer->renderer->dev->dev;
@@ -1015,6 +1025,8 @@ static struct wlr_vk_render_buffer *create_render_buffer(
 	wlr_addon_init(&buffer->addon, &wlr_buffer->addons, renderer,
 		&render_buffer_addon_impl);
 	wl_list_insert(&renderer->render_buffers, &buffer->link);
+	buffer->buffer_release.notify = handle_render_buffer_release;
+	wl_signal_add(&wlr_buffer->events.release, &buffer->buffer_release);
 
 	struct wlr_dmabuf_attributes dmabuf = {0};
 	if (!wlr_buffer_get_dmabuf(wlr_buffer, &dmabuf)) {

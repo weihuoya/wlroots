@@ -6,6 +6,19 @@
 
 void output_pending_resolution(struct wlr_output *output,
 	const struct wlr_output_state *state, int *width, int *height);
+void output_pending_buffer_size(struct wlr_output *output,
+	const struct wlr_output_state *state, int *width, int *height);
+enum wl_output_transform output_pending_transform(struct wlr_output *output,
+	const struct wlr_output_state *state);
+bool output_offload_transform(struct wlr_output *output);
+bool output_state_offload_transform(struct wlr_output *output,
+	const struct wlr_output_state *state);
+void output_state_apply_offload_transform(struct wlr_output *output,
+	struct wlr_output_state *state);
+bool output_rotate_plane_fits(struct wlr_output *output,
+	enum wl_output_transform transform, int lines);
+void output_offload_transform_failed(struct wlr_output *output);
+void output_offload_transform_changed(struct wlr_output *output);
 bool output_pending_enabled(struct wlr_output *output,
 	const struct wlr_output_state *state);
 const struct wlr_output_image_description *output_pending_image_description(
@@ -24,6 +37,9 @@ bool output_cursor_set_texture(struct wlr_output_cursor *cursor,
 	uint64_t wait_point);
 bool output_cursor_refresh_color_transform(struct wlr_output_cursor *cursor,
 	const struct wlr_output_image_description *img_desc);
+void output_cursor_refresh_transform(struct wlr_output *output);
+enum wl_output_transform output_cursor_hardware_buffer_transform(
+	const struct wlr_output_cursor *cursor);
 
 void output_defer_present(struct wlr_output *output, struct wlr_output_event_present event);
 

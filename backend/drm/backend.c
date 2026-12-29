@@ -44,6 +44,8 @@ static void backend_destroy(struct wlr_backend *backend) {
 		drm_page_flip_destroy(page_flip);
 	}
 
+	drmModeAtomicFree(drm->atomic_req);
+
 	wlr_backend_finish(backend);
 
 	wl_list_remove(&drm->session_destroy.link);

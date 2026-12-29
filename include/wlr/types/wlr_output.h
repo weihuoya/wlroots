@@ -135,6 +135,9 @@ struct wlr_output_state {
 	// offset is relative to the origin of this output. Double-buffered by
 	// WLR_OUTPUT_STATE_BUFFER along with `buffer`.
 	struct wlr_box buffer_dst_box;
+	// Transform applied by the backend when scanning out the buffer.
+	// Double-buffered by WLR_OUTPUT_STATE_BUFFER along with `buffer`.
+	enum wl_output_transform buffer_transform;
 
 	/* Request a tearing page-flip. When enabled, this may cause the output to
 	 * display a part of the previous buffer and a part of the current buffer at
@@ -278,6 +281,10 @@ struct wlr_output {
 		struct wlr_output_image_description image_description_value;
 		struct wlr_color_transform *color_transform;
 		struct wlr_color_primaries default_primaries_value;
+		bool offload_transform_enabled;
+		bool offload_transform_supported;
+		bool offload_transform_failed;
+		int offload_transform_max_height;
 	} WLR_PRIVATE;
 };
 

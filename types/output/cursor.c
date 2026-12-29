@@ -92,6 +92,10 @@ void wlr_output_add_software_cursors_to_render_pass(struct wlr_output *output,
 		struct wlr_render_pass *render_pass, const pixman_region32_t *damage) {
 	int width, height;
 	wlr_output_transformed_resolution(output, &width, &height);
+	// an offloaded transform leaves the render buffer unrotated
+	enum wl_output_transform buffer_transform =
+		output_offload_transform(output) ?
+		WL_OUTPUT_TRANSFORM_NORMAL : output->transform;
 
 	struct wlr_output_cursor *cursor;
 	wl_list_for_each(cursor, &output->cursors, link) {
@@ -108,7 +112,7 @@ void wlr_output_add_software_cursors_to_render_pass(struct wlr_output *output,
 		struct wlr_box box;
 		output_cursor_get_box(cursor, &box);
 		wlr_box_transform(&box, &box,
-			wlr_output_transform_invert(output->transform), width, height);
+			wlr_output_transform_invert(buffer_transform), width, height);
 
 		pixman_region32_t cursor_damage;
 		pixman_region32_init_rect(&cursor_damage,
@@ -124,7 +128,7 @@ void wlr_output_add_software_cursors_to_render_pass(struct wlr_output *output,
 
 		enum wl_output_transform transform =
 			wlr_output_transform_invert(cursor->transform);
-		transform = wlr_output_transform_compose(transform, output->transform);
+		transform = wlr_output_transform_compose(transform, buffer_transform);
 
 		wlr_render_pass_add_texture(render_pass, &(struct wlr_render_texture_options) {
 			.texture = texture,
@@ -185,6 +189,11 @@ static bool output_pick_cursor_format(struct wlr_output *output,
 	return output_pick_format(output, display_formats, format, DRM_FORMAT_ARGB8888);
 }
 
+enum wl_output_transform output_cursor_hardware_buffer_transform(
+		const struct wlr_output_cursor *cursor) {
+	return cursor->output->transform;
+}
+
 /**
  * Converts between wlr_output_cursor's orientation and the orientation of the
  * buffer passed to output->impl->set_cursor.
@@ -193,7 +202,8 @@ static bool output_pick_cursor_format(struct wlr_output *output,
  */
 static void output_cursor_transform_coords(const struct wlr_output_cursor *cursor,
 		int *width, int *height) {
-	wlr_output_transform_coords(cursor->output->transform, width, height);
+	wlr_output_transform_coords(output_cursor_hardware_buffer_transform(cursor),
+		width, height);
 }
 
 /**
@@ -207,7 +217,8 @@ static void output_cursor_to_hardware_buffer_coords(const struct wlr_output_curs
 	// wlr_box_transform expects pre-transform dimensions
 	output_cursor_transform_coords(cursor, &width, &height);
 
-	wlr_box_transform(box, box, wlr_output_transform_invert(cursor->output->transform),
+	wlr_box_transform(box, box,
+		wlr_output_transform_invert(output_cursor_hardware_buffer_transform(cursor)),
 		width, height);
 }
 
@@ -296,7 +307,8 @@ static struct wlr_buffer *render_cursor_buffer(struct wlr_output_cursor *cursor)
 	}
 
 	enum wl_output_transform transform = wlr_output_transform_invert(cursor->transform);
-	transform = wlr_output_transform_compose(transform, output->transform);
+	transform = wlr_output_transform_compose(transform,
+		output_cursor_hardware_buffer_transform(cursor));
 
 	wlr_render_pass_add_rect(pass, &(struct wlr_render_rect_options){
 		.box = { .width = buffer->width, .height = buffer->height },
@@ -354,6 +366,16 @@ static bool output_cursor_attempt_hardware(struct wlr_output_cursor *cursor) {
 		output->hardware_cursor = cursor;
 	}
 	return ok;
+}
+
+void output_cursor_refresh_transform(struct wlr_output *output) {
+	struct wlr_output_cursor *cursor = output->hardware_cursor;
+	if (cursor == NULL) {
+		return;
+	}
+	if (!output_cursor_attempt_hardware(cursor)) {
+		output_disable_hardware_cursor(output);
+	}
 }
 
 bool wlr_output_cursor_set_buffer(struct wlr_output_cursor *cursor,

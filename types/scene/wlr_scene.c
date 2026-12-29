@@ -5,6 +5,7 @@
 #include <wlr/render/swapchain.h>
 #include <wlr/render/drm_syncobj.h>
 #include <wlr/render/wlr_renderer.h>
+#include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_color_management_v1.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_damage_ring.h>
@@ -413,12 +414,21 @@ static void logical_to_buffer_coords(pixman_region32_t *region, const struct ren
 	wlr_region_transform(region, region, transform, data->trans_width, data->trans_height);
 }
 
+static void scene_output_buffer_size(struct wlr_output *output, int *w, int *h) {
+	*w = output->width;
+	*h = output->height;
+	if (output_offload_transform(output)) {
+		wlr_output_transform_coords(output->transform, w, h);
+	}
+}
+
 static void output_to_buffer_coords(pixman_region32_t *damage, struct wlr_output *output) {
 	int width, height;
 	wlr_output_transformed_resolution(output, &width, &height);
 
-	wlr_region_transform(damage, damage,
-		wlr_output_transform_invert(output->transform), width, height);
+	enum wl_output_transform transform = output_offload_transform(output) ?
+		WL_OUTPUT_TRANSFORM_NORMAL : wlr_output_transform_invert(output->transform);
+	wlr_region_transform(damage, damage, transform, width, height);
 }
 
 static int scale_length(int length, int offset, float scale) {
@@ -444,7 +454,9 @@ static void scene_output_damage(struct wlr_scene_output *scene_output,
 
 	pixman_region32_t clipped;
 	pixman_region32_init(&clipped);
-	pixman_region32_intersect_rect(&clipped, damage, 0, 0, output->width, output->height);
+	int buffer_width, buffer_height;
+	scene_output_buffer_size(output, &buffer_width, &buffer_height);
+	pixman_region32_intersect_rect(&clipped, damage, 0, 0, buffer_width, buffer_height);
 
 	if (!pixman_region32_empty(&clipped)) {
 		wlr_output_schedule_frame(scene_output->output);
@@ -461,7 +473,9 @@ static void scene_output_damage_whole(struct wlr_scene_output *scene_output) {
 	struct wlr_output *output = scene_output->output;
 
 	pixman_region32_t damage;
-	pixman_region32_init_rect(&damage, 0, 0, output->width, output->height);
+	int buffer_width, buffer_height;
+	scene_output_buffer_size(output, &buffer_width, &buffer_height);
+	pixman_region32_init_rect(&damage, 0, 0, buffer_width, buffer_height);
 	scene_output_damage(scene_output, &damage);
 	pixman_region32_fini(&damage);
 }
@@ -1741,9 +1755,16 @@ static void scene_node_output_update(struct wlr_scene_node *node,
 	update_node_update_outputs(node, outputs, ignore, force);
 }
 
+static void scene_output_invalidate_direct_scanout_test(
+		struct wlr_scene_output *scene_output) {
+	scene_output->direct_scanout_test.valid = false;
+	scene_output->direct_scanout_test_failed.valid = false;
+}
+
 static void scene_output_update_geometry(struct wlr_scene_output *scene_output,
 		bool force_update) {
 	scene_output_damage_whole(scene_output);
+	scene_output_invalidate_direct_scanout_test(scene_output);
 
 	scene_node_output_update(&scene_output->scene->tree.node,
 			&scene_output->scene->outputs, NULL, force_update ? scene_output : NULL);
@@ -1778,6 +1799,14 @@ static void scene_output_handle_commit(struct wl_listener *listener, void *data)
 		scene_output_update_geometry(scene_output, force_update);
 	}
 
+	if (state->committed & ~(WLR_OUTPUT_STATE_BUFFER |
+			WLR_OUTPUT_STATE_DAMAGE |
+			WLR_OUTPUT_STATE_WAIT_TIMELINE |
+			WLR_OUTPUT_STATE_SIGNAL_TIMELINE |
+			WLR_OUTPUT_STATE_COLOR_REPRESENTATION)) {
+		scene_output_invalidate_direct_scanout_test(scene_output);
+	}
+
 	if (scene_output->scene->debug_damage_option == WLR_SCENE_DEBUG_DAMAGE_HIGHLIGHT &&
 			!wl_list_empty(&scene_output->damage_highlight_regions)) {
 		wlr_output_schedule_frame(scene_output->output);
@@ -1803,8 +1832,9 @@ static void scene_output_handle_damage(struct wl_listener *listener, void *data)
 	pixman_region32_t damage;
 	pixman_region32_init(&damage);
 	pixman_region32_copy(&damage, event->damage);
-	wlr_region_transform(&damage, &damage,
-		wlr_output_transform_invert(output->transform), width, height);
+	enum wl_output_transform transform = output_offload_transform(output) ?
+		WL_OUTPUT_TRANSFORM_NORMAL : wlr_output_transform_invert(output->transform);
+	wlr_region_transform(&damage, &damage, transform, width, height);
 	scene_output_damage(scene_output, &damage);
 	pixman_region32_fini(&damage);
 }
@@ -1919,6 +1949,13 @@ void wlr_scene_output_destroy(struct wlr_scene_output *scene_output) {
 	wlr_color_transform_unref(scene_output->combined_color_transform);
 	wl_array_release(&scene_output->render_list);
 	free(scene_output);
+}
+
+void wlr_scene_output_invalidate_direct_scanout(struct wlr_scene_output *scene_output) {
+	if (scene_output == NULL) {
+		return;
+	}
+	scene_output_invalidate_direct_scanout_test(scene_output);
 }
 
 struct wlr_scene_output *wlr_scene_get_scene_output(struct wlr_scene *scene,
@@ -2091,9 +2128,10 @@ static bool color_management_is_scanout_allowed(const struct wlr_output_image_de
 				img_desc->primaries == buffer->primaries;
 	}
 	// If the output doesn't have colorimetry image description set, we can only
-	// scan out buffers with default colorimetry (gamma2.2 transfer and sRGB
-	// primaries) used in wlroots.
-	return buffer->transfer_function == WLR_COLOR_TRANSFER_FUNCTION_GAMMA22 &&
+	// scan out buffers with default colorimetry (sRGB or gamma2.2 transfer and
+	// sRGB primaries) used in wlroots.
+	return (buffer->transfer_function == WLR_COLOR_TRANSFER_FUNCTION_SRGB ||
+			buffer->transfer_function == WLR_COLOR_TRANSFER_FUNCTION_GAMMA22) &&
 			buffer->primaries == WLR_COLOR_NAMED_PRIMARIES_SRGB;
 }
 
@@ -2106,9 +2144,37 @@ enum scene_direct_scanout_result {
 	// resolve this incompatibility.
 	SCANOUT_CANDIDATE,
 
+	// A previous test with the same parameters failed.
+	SCANOUT_CANDIDATE_CACHED,
+
 	// Scanout is successful.
 	SCANOUT_SUCCESS,
 };
+
+static bool scene_direct_scanout_test_equal(
+		const struct wlr_scene_output_direct_scanout_test *a,
+		const struct wlr_scene_output_direct_scanout_test *b) {
+	return a->buffer_format == b->buffer_format &&
+		a->buffer_modifier == b->buffer_modifier &&
+		a->buffer_width == b->buffer_width &&
+		a->buffer_height == b->buffer_height &&
+		a->buffer_num_planes == b->buffer_num_planes &&
+		memcmp(a->buffer_stride, b->buffer_stride, sizeof(a->buffer_stride)) == 0 &&
+		memcmp(a->buffer_offset, b->buffer_offset, sizeof(a->buffer_offset)) == 0 &&
+		wlr_fbox_equal(&a->src_box, &b->src_box) &&
+		wlr_box_equal(&a->dst_box, &b->dst_box) &&
+		a->buffer_transform == b->buffer_transform &&
+		a->color_encoding == b->color_encoding &&
+		a->color_range == b->color_range &&
+		a->tearing_page_flip == b->tearing_page_flip &&
+		a->allow_reconfiguration == b->allow_reconfiguration &&
+		a->offload_transform_failed == b->offload_transform_failed &&
+		a->output_width == b->output_width &&
+		a->output_height == b->output_height &&
+		a->output_transform == b->output_transform &&
+		a->output_scale == b->output_scale &&
+		a->output_render_format == b->output_render_format;
+}
 
 static enum scene_direct_scanout_result scene_entry_try_direct_scanout(
 		struct render_list_entry *entry, struct wlr_output_state *state,
@@ -2149,8 +2215,25 @@ static enum scene_direct_scanout_result scene_entry_try_direct_scanout(
 		.height = default_height,
 	};
 
-	if (buffer->transform != data->transform) {
-		return SCANOUT_INELIGIBLE;
+	bool offload_transform = output_state_offload_transform(scene_output->output,
+		state);
+	enum wl_output_transform scanout_transform = offload_transform ?
+		output_pending_transform(scene_output->output, state) : data->transform;
+	enum wl_output_transform plane_transform = WL_OUTPUT_TRANSFORM_NORMAL;
+	if (buffer->transform != scanout_transform) {
+		plane_transform = wlr_output_transform_compose(scanout_transform,
+			wlr_output_transform_invert(buffer->transform));
+		if (plane_transform >= WL_OUTPUT_TRANSFORM_FLIPPED) {
+			return SCANOUT_INELIGIBLE;
+		}
+		// the plane rotates a buffer it can take even when the output is composited
+		if (!scene_output->output->offload_transform_enabled ||
+				!scene_output->output->offload_transform_supported ||
+				scene_output->output->offload_transform_failed ||
+				!output_rotate_plane_fits(scene_output->output,
+					plane_transform, buffer->buffer->height)) {
+			return SCANOUT_INELIGIBLE;
+		}
 	}
 
 	const struct wlr_output_image_description *img_desc = output_pending_image_description(scene_output->output, state);
@@ -2183,11 +2266,28 @@ static enum scene_direct_scanout_result scene_entry_try_direct_scanout(
 	}
 
 	// Translate the position from scene coordinates to output coordinates
-	pending.buffer_dst_box.x = entry->x - scene_output->x;
-	pending.buffer_dst_box.y = entry->y - scene_output->y;
+	if (offload_transform) {
+		// the node must cover the whole output, the plane scales and rotates it onto the mode
+		int sw, sh, ow, oh;
+		scene_node_get_size(node, &sw, &sh);
+		wlr_output_effective_resolution(scene_output->output, &ow, &oh);
+		if (entry->x != scene_output->x || entry->y != scene_output->y ||
+				sw != ow || sh != oh) {
+			wlr_output_state_finish(&pending);
+			return SCANOUT_INELIGIBLE;
+		}
 
-	scene_node_get_size(node, &pending.buffer_dst_box.width, &pending.buffer_dst_box.height);
-	transform_output_box(&pending.buffer_dst_box, data);
+		pending.buffer_dst_box.x = 0;
+		pending.buffer_dst_box.y = 0;
+		pending.buffer_dst_box.width = scene_output->output->width;
+		pending.buffer_dst_box.height = scene_output->output->height;
+	} else {
+		pending.buffer_dst_box.x = entry->x - scene_output->x;
+		pending.buffer_dst_box.y = entry->y - scene_output->y;
+
+		scene_node_get_size(node, &pending.buffer_dst_box.width, &pending.buffer_dst_box.height);
+		transform_output_box(&pending.buffer_dst_box, data);
+	}
 
 	struct wlr_buffer *wlr_buffer = buffer->buffer;
 	struct wlr_client_buffer *client_buffer = wlr_client_buffer_get(wlr_buffer);
@@ -2196,6 +2296,7 @@ static enum scene_direct_scanout_result scene_entry_try_direct_scanout(
 	}
 
 	wlr_output_state_set_buffer(&pending, wlr_buffer);
+	pending.buffer_transform = plane_transform;
 	if (buffer->wait_timeline != NULL) {
 		wlr_output_state_set_wait_timeline(&pending, buffer->wait_timeline, buffer->wait_point);
 	}
@@ -2216,9 +2317,71 @@ static enum scene_direct_scanout_result scene_entry_try_direct_scanout(
 			buffer->color_encoding, buffer->color_range);
 	}
 
-	if (!wlr_output_test_state(scene_output->output, &pending)) {
+	struct wlr_output *output = scene_output->output;
+	struct wlr_output_cursor *cursor = output->hardware_cursor;
+	const uint32_t cache_committed = WLR_OUTPUT_STATE_BUFFER |
+		WLR_OUTPUT_STATE_DAMAGE | WLR_OUTPUT_STATE_WAIT_TIMELINE |
+		WLR_OUTPUT_STATE_SIGNAL_TIMELINE |
+		WLR_OUTPUT_STATE_COLOR_REPRESENTATION;
+	struct wlr_dmabuf_attributes dmabuf;
+	bool cache_eligible = (cursor == NULL || !cursor->enabled || !cursor->visible) &&
+		img_desc == NULL &&
+		(pending.committed & ~cache_committed) == 0 &&
+		wlr_buffer_get_dmabuf(wlr_buffer, &dmabuf);
+	struct wlr_scene_output_direct_scanout_test cache_key = {0};
+	if (cache_eligible) {
+		cache_key = (struct wlr_scene_output_direct_scanout_test){
+			.valid = true,
+			.buffer_format = dmabuf.format,
+			.buffer_modifier = dmabuf.modifier,
+			.buffer_width = wlr_buffer->width,
+			.buffer_height = wlr_buffer->height,
+			.buffer_num_planes = dmabuf.n_planes,
+			.src_box = pending.buffer_src_box,
+			.dst_box = pending.buffer_dst_box,
+			.buffer_transform = pending.buffer_transform,
+			.color_encoding = pending.color_encoding,
+			.color_range = pending.color_range,
+			.tearing_page_flip = pending.tearing_page_flip,
+			.allow_reconfiguration = pending.allow_reconfiguration,
+			.offload_transform_failed = output->offload_transform_failed,
+			.output_width = output->width,
+			.output_height = output->height,
+			.output_transform = output->transform,
+			.output_scale = output->scale,
+			.output_render_format = output->render_format,
+		};
+		for (size_t i = 0; i < cache_key.buffer_num_planes && i < (size_t)WLR_DMABUF_MAX_PLANES; i++) {
+			cache_key.buffer_stride[i] = dmabuf.stride[i];
+			cache_key.buffer_offset[i] = dmabuf.offset[i];
+		}
+	}
+
+	bool failed_cache_hit = cache_eligible &&
+		cache_key.buffer_transform != WL_OUTPUT_TRANSFORM_NORMAL &&
+		scene_output->direct_scanout_test_failed.valid &&
+		scene_direct_scanout_test_equal(&scene_output->direct_scanout_test_failed,
+			&cache_key);
+	if (failed_cache_hit) {
+		wlr_output_state_finish(&pending);
+		return SCANOUT_CANDIDATE_CACHED;
+	}
+
+	bool cache_hit = cache_eligible &&
+		scene_output->direct_scanout_test.valid &&
+		scene_direct_scanout_test_equal(&scene_output->direct_scanout_test, &cache_key);
+	if (!cache_hit && !wlr_output_test_state(output, &pending)) {
+		scene_output->direct_scanout_test.valid = false;
+		if (cache_eligible && cache_key.buffer_transform != WL_OUTPUT_TRANSFORM_NORMAL) {
+			scene_output->direct_scanout_test_failed = cache_key;
+		}
 		wlr_output_state_finish(&pending);
 		return SCANOUT_CANDIDATE;
+	}
+	if (cache_eligible && !cache_hit) {
+		scene_output->direct_scanout_test = cache_key;
+	} else if (!cache_eligible) {
+		scene_output->direct_scanout_test.valid = false;
 	}
 
 	if (!wlr_output_state_copy(state, &pending)) {
@@ -2258,6 +2421,7 @@ bool wlr_scene_output_commit(struct wlr_scene_output *scene_output,
 
 	ok = wlr_output_commit_state(scene_output->output, &state);
 	if (!ok) {
+		scene_output_invalidate_direct_scanout_test(scene_output);
 		goto out;
 	}
 
@@ -2331,7 +2495,7 @@ static bool scene_output_combine_color_transforms(
 		inv_eotf = wlr_color_transform_ref(supplied);
 	} else {
 		inv_eotf = wlr_color_transform_init_linear_to_inverse_eotf(
-			WLR_COLOR_TRANSFER_FUNCTION_GAMMA22);
+			WLR_COLOR_TRANSFER_FUNCTION_SRGB);
 		if (inv_eotf == NULL) {
 			goto cleanup_transforms;
 		}
@@ -2410,7 +2574,7 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
 	};
 
 	int resolution_width, resolution_height;
-	output_pending_resolution(output, state,
+	output_pending_buffer_size(output, state,
 		&resolution_width, &resolution_height);
 
 	if (state->committed & WLR_OUTPUT_STATE_TRANSFORM) {
@@ -2419,6 +2583,11 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
 		}
 
 		render_data.transform = state->transform;
+	}
+
+	output_state_apply_offload_transform(output, state);
+	if (output_state_offload_transform(output, state)) {
+		render_data.transform = WL_OUTPUT_TRANSFORM_NORMAL;
 	}
 
 	if (state->committed & WLR_OUTPUT_STATE_SCALE) {
@@ -2519,6 +2688,9 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
 	}
 
 	bool scanout = scanout_result == SCANOUT_SUCCESS;
+	if (!scanout && scanout_result != SCANOUT_CANDIDATE_CACHED) {
+		scene_output->direct_scanout_test.valid = false;
+	}
 	if (scene_output->prev_scanout != scanout) {
 		scene_output->prev_scanout = scanout;
 		wlr_log(WLR_DEBUG, "Direct scan-out %s",

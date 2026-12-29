@@ -1,5 +1,6 @@
 #include <assert.h>
 #include <drm_fourcc.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -52,9 +53,16 @@ static bool atomic_commit(drmModeAtomicReq *req, struct wlr_drm_backend *drm,
 		const struct wlr_drm_device_state *state,
 		struct wlr_drm_page_flip *page_flip, uint32_t flags) {
 	int ret = drmModeAtomicCommit(drm->fd, req, flags, page_flip);
+	int err = 0;
+	if (ret != 0) {
+		err = ret == -1 ? -errno : ret;
+	}
+	drm->last_commit_error = err;
 	if (ret != 0) {
 		enum wlr_log_importance log_level = WLR_ERROR;
 		if (flags & DRM_MODE_ATOMIC_TEST_ONLY) {
+			log_level = WLR_DEBUG;
+		} else if (err == -EBUSY || err == -EAGAIN) {
 			log_level = WLR_DEBUG;
 		}
 
@@ -136,6 +144,14 @@ bool create_fb_damage_clips_blob(struct wlr_drm_backend *drm,
 	pixman_region32_t clipped;
 	pixman_region32_init(&clipped);
 	pixman_region32_intersect_rect(&clipped, damage, 0, 0, width, height);
+
+	pixman_box32_t full = { .x1 = 0, .y1 = 0, .x2 = width, .y2 = height };
+	if (pixman_region32_contains_rectangle(&clipped, &full) == PIXMAN_REGION_IN) {
+		// A zero blob tells the driver that the whole framebuffer is damaged
+		*blob_id = 0;
+		pixman_region32_fini(&clipped);
+		return true;
+	}
 
 	int rects_len;
 	const pixman_box32_t *rects = pixman_region32_rectangles(&clipped, &rects_len);
@@ -371,8 +387,19 @@ bool drm_atomic_connector_prepare(struct wlr_drm_connector_state *state, bool mo
 	uint32_t fb_damage_clips = 0;
 	if ((state->base->committed & WLR_OUTPUT_STATE_DAMAGE) &&
 			crtc->primary->props.fb_damage_clips != 0) {
+		pixman_region32_t full_damage;
+		const pixman_region32_t *damage = &state->base->damage;
+		if (state->base->buffer_transform != WL_OUTPUT_TRANSFORM_NORMAL) {
+			pixman_region32_init_rect(&full_damage, 0, 0,
+				state->primary_fb->wlr_buf->width,
+				state->primary_fb->wlr_buf->height);
+			damage = &full_damage;
+		}
 		create_fb_damage_clips_blob(drm, state->primary_fb->wlr_buf->width,
-			state->primary_fb->wlr_buf->height, &state->base->damage, &fb_damage_clips);
+			state->primary_fb->wlr_buf->height, damage, &fb_damage_clips);
+		if (state->base->buffer_transform != WL_OUTPUT_TRANSFORM_NORMAL) {
+			pixman_region32_fini(&full_damage);
+		}
 	}
 
 	int in_fence_fd = -1;
@@ -490,7 +517,8 @@ uint64_t to_fp16(double v) {
 
 static bool set_plane_props(drmModeAtomicReq *req, struct wlr_drm_backend *drm,
 		struct wlr_drm_plane *plane, struct wlr_drm_fb *fb, uint32_t crtc_id,
-		const struct wlr_box *dst_box, const struct wlr_fbox *src_box) {
+		const struct wlr_box *dst_box, const struct wlr_fbox *src_box,
+		enum wl_output_transform transform) {
 	uint32_t id = plane->id;
 	const struct wlr_drm_plane_props *props = &plane->props;
 
@@ -499,7 +527,7 @@ static bool set_plane_props(drmModeAtomicReq *req, struct wlr_drm_backend *drm,
 		return false;
 	}
 
-	return atomic_add(req, id, props->src_x, to_fp16(src_box->x)) &&
+	bool ok = atomic_add(req, id, props->src_x, to_fp16(src_box->x)) &&
 		atomic_add(req, id, props->src_y, to_fp16(src_box->y)) &&
 		atomic_add(req, id, props->src_w, to_fp16(src_box->width)) &&
 		atomic_add(req, id, props->src_h, to_fp16(src_box->height)) &&
@@ -509,6 +537,36 @@ static bool set_plane_props(drmModeAtomicReq *req, struct wlr_drm_backend *drm,
 		atomic_add(req, id, props->crtc_y, dst_box->y) &&
 		atomic_add(req, id, props->crtc_w, dst_box->width) &&
 		atomic_add(req, id, props->crtc_h, dst_box->height);
+	if (!ok) {
+		return false;
+	}
+
+	if (props->rotation != 0) {
+		uint64_t rotation = DRM_MODE_ROTATE_0;
+		switch (transform) {
+		case WL_OUTPUT_TRANSFORM_NORMAL:
+			rotation = DRM_MODE_ROTATE_0;
+			break;
+		case WL_OUTPUT_TRANSFORM_90:
+			rotation = DRM_MODE_ROTATE_90;
+			break;
+		case WL_OUTPUT_TRANSFORM_180:
+			rotation = DRM_MODE_ROTATE_180;
+			break;
+		case WL_OUTPUT_TRANSFORM_270:
+			rotation = DRM_MODE_ROTATE_270;
+			break;
+		default:
+			return false;
+		}
+		if (!atomic_add(req, id, props->rotation, rotation)) {
+			return false;
+		}
+	} else if (transform != WL_OUTPUT_TRANSFORM_NORMAL) {
+		return false;
+	}
+
+	return true;
 }
 
 bool drm_atomic_connector_set_props(drmModeAtomicReq *req,
@@ -576,28 +634,36 @@ static bool set_plane_in_fence_fd(drmModeAtomicReq *req,
 }
 
 static bool set_primary_plane_props(drmModeAtomicReq *req,
-		struct wlr_drm_connector_state *state) {
+		struct wlr_drm_connector_state *state, bool modeset) {
 	struct wlr_drm_connector *conn = state->connector;
 	struct wlr_drm_crtc *crtc = conn->crtc;
 	struct wlr_drm_plane *plane = crtc->primary;
 	bool ok = true;
 
-	ok = ok && set_plane_props(req, conn->backend, plane, state->primary_fb, crtc->id,
-		&state->primary_viewport.dst_box, &state->primary_viewport.src_box);
-	if (plane->props.color_encoding != 0) {
-		ok = ok && atomic_add(req, plane->id,
-			plane->props.color_encoding, state->primary_color_encoding);
-	}
-	if (plane->props.color_range != 0) {
-		ok = ok && atomic_add(req, plane->id,
-			plane->props.color_range, state->primary_color_range);
-	}
-	if (plane->props.fb_damage_clips != 0) {
-		ok = ok && atomic_add(req, plane->id,
-			plane->props.fb_damage_clips, state->fb_damage_clips);
-	}
-	if (state->primary_in_fence_fd >= 0) {
-		ok = ok && set_plane_in_fence_fd(req, plane, state->primary_in_fence_fd);
+	// Re-submitting the on-screen buffer would make the kernel rotate it again
+	bool primary_unchanged = !modeset &&
+		!(state->base->committed & WLR_OUTPUT_STATE_BUFFER) &&
+		crtc->primary->queued_fb == NULL &&
+		state->primary_fb == crtc->primary->current_fb;
+	if (!primary_unchanged) {
+		ok = ok && set_plane_props(req, conn->backend, plane, state->primary_fb, crtc->id,
+			&state->primary_viewport.dst_box, &state->primary_viewport.src_box,
+			state->primary_viewport.transform);
+		if (plane->props.color_encoding != 0) {
+			ok = ok && atomic_add(req, plane->id,
+				plane->props.color_encoding, state->primary_color_encoding);
+		}
+		if (plane->props.color_range != 0) {
+			ok = ok && atomic_add(req, plane->id,
+				plane->props.color_range, state->primary_color_range);
+		}
+		if (plane->props.fb_damage_clips != 0) {
+			ok = ok && atomic_add(req, plane->id,
+				plane->props.fb_damage_clips, state->fb_damage_clips);
+		}
+		if (state->primary_in_fence_fd >= 0) {
+			ok = ok && set_plane_in_fence_fd(req, plane, state->primary_in_fence_fd);
+		}
 	}
 
 	return ok;
@@ -610,9 +676,13 @@ static bool set_cursor_plane_props(drmModeAtomicReq *req,
 	struct wlr_drm_plane *plane = crtc->cursor;
 
 	if (!drm_connector_is_cursor_visible(conn)) {
+		if (!conn->cursor_plane_enabled) {
+			return true;
+		}
 		return plane_disable(req, plane);
 	}
 
+	state->cursor_plane_enabled = true;
 	bool ok = true;
 
 	struct wlr_fbox cursor_src = {
@@ -626,7 +696,7 @@ static bool set_cursor_plane_props(drmModeAtomicReq *req,
 		.height = state->cursor_fb->wlr_buf->height,
 	};
 	ok = ok && set_plane_props(req, conn->backend, plane, state->cursor_fb,
-		crtc->id, &cursor_dst, &cursor_src);
+		crtc->id, &cursor_dst, &cursor_src, WL_OUTPUT_TRANSFORM_NORMAL);
 	if (conn->backend->has_cursor_plane_hotspot) {
 		ok = ok && atomic_add(req, plane->id,
 			plane->props.hotspot_x, conn->cursor_hotspot_x);
@@ -647,7 +717,7 @@ static bool atomic_connector_add(drmModeAtomicReq *req,
 	ok = ok && drm_atomic_connector_set_props(req, state, modeset);
 	ok = ok && drm_atomic_crtc_set_props(req, state);
 	if (active) {
-		ok = ok && set_primary_plane_props(req, state);
+		ok = ok && set_primary_plane_props(req, state, modeset);
 		if (crtc->cursor) {
 			ok = ok && set_cursor_plane_props(req, state);
 		}
@@ -665,7 +735,7 @@ static bool atomic_device_commit(struct wlr_drm_backend *drm,
 		const struct wlr_drm_device_state *state,
 		struct wlr_drm_page_flip *page_flip, uint32_t flags, bool test_only) {
 	bool ok = false;
-	drmModeAtomicReq *req = NULL;
+	drmModeAtomicReq *req = drm->atomic_req;
 
 	for (size_t i = 0; i < state->connectors_len; i++) {
 		if (!drm_atomic_connector_prepare(&state->connectors[i], state->modeset)) {
@@ -673,10 +743,15 @@ static bool atomic_device_commit(struct wlr_drm_backend *drm,
 		}
 	}
 
-	req = drmModeAtomicAlloc();
-	if (!req) {
-		wlr_log_errno(WLR_ERROR, "Allocation failed");
-		goto out;
+	if (req == NULL) {
+		req = drmModeAtomicAlloc();
+		if (!req) {
+			wlr_log_errno(WLR_ERROR, "Allocation failed");
+			goto out;
+		}
+		drm->atomic_req = req;
+	} else {
+		drmModeAtomicSetCursor(req, 0);
 	}
 
 	for (size_t i = 0; i < state->connectors_len; i++) {
@@ -698,8 +773,6 @@ static bool atomic_device_commit(struct wlr_drm_backend *drm,
 	ok = atomic_commit(req, drm, state, page_flip, flags);
 
 out:
-	drmModeAtomicFree(req);
-
 	for (size_t i = 0; i < state->connectors_len; i++) {
 		struct wlr_drm_connector_state *conn_state = &state->connectors[i];
 		if (ok && !test_only) {

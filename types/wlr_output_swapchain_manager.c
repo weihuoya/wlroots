@@ -107,7 +107,7 @@ static bool manager_output_prepare(struct wlr_output_swapchain_manager_output *m
 	}
 
 	int width, height;
-	output_pending_resolution(output, state, &width, &height);
+	output_pending_buffer_size(output, state, &width, &height);
 	if (width == 0 || height == 0) {
 		wlr_log(WLR_DEBUG, "Cannot allocate swapchain for zero resolution (%dx%d)", width, height);
 		return false;
@@ -153,6 +153,7 @@ static bool manager_output_prepare(struct wlr_output_swapchain_manager_output *m
 	}
 
 	wlr_output_state_set_buffer(state, buffer);
+	output_state_apply_offload_transform(output, state);
 	wlr_buffer_unlock(buffer);
 	manager_output->pending_swapchain = swapchain;
 	return true;
@@ -198,6 +199,29 @@ static bool manager_test(struct wlr_output_swapchain_manager *manager,
 	return true;
 }
 
+static bool manager_test_with_offload_fallback(
+		struct wlr_output_swapchain_manager *manager,
+		struct wlr_backend_output_state *states, size_t states_len,
+		bool explicit_modifiers) {
+	while (!manager_test(manager, states, states_len, explicit_modifiers)) {
+		bool disabled_offload = false;
+		for (size_t i = 0; i < states_len; i++) {
+			struct wlr_backend_output_state *state = &states[i];
+			if (!(state->base.committed & WLR_OUTPUT_STATE_BUFFER) ||
+					!output_state_offload_transform(state->output, &state->base) ||
+					wlr_output_test_state(state->output, &state->base)) {
+				continue;
+			}
+			output_offload_transform_failed(state->output);
+			disabled_offload = true;
+		}
+		if (!disabled_offload) {
+			return false;
+		}
+	}
+	return true;
+}
+
 bool wlr_output_swapchain_manager_prepare(struct wlr_output_swapchain_manager *manager,
 		const struct wlr_backend_output_state *states, size_t states_len) {
 	bool ok = false;
@@ -210,9 +234,9 @@ bool wlr_output_swapchain_manager_prepare(struct wlr_output_swapchain_manager *m
 		pending[i].base.buffer = NULL;
 	}
 
-	ok = manager_test(manager, pending, states_len, true);
+	ok = manager_test_with_offload_fallback(manager, pending, states_len, true);
 	if (!ok) {
-		ok = manager_test(manager, pending, states_len, false);
+		ok = manager_test_with_offload_fallback(manager, pending, states_len, false);
 	}
 
 	for (size_t i = 0; i < states_len; i++) {

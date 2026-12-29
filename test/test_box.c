@@ -1,5 +1,6 @@
 #include <assert.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <wlr/util/box.h>
 
 static void test_box_empty(void) {

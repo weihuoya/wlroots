@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <drm_fourcc.h>
 #include <drm_mode.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <stdint.h>
@@ -499,23 +500,19 @@ void drm_page_flip_destroy(struct wlr_drm_page_flip *page_flip) {
 	}
 
 	wl_list_remove(&page_flip->link);
-	free(page_flip->connectors);
 	free(page_flip);
 }
 
 static struct wlr_drm_page_flip *drm_page_flip_create(struct wlr_drm_backend *drm,
 		const struct wlr_drm_device_state *state) {
-	struct wlr_drm_page_flip *page_flip = calloc(1, sizeof(*page_flip));
+	struct wlr_drm_page_flip *page_flip = calloc(1,
+		sizeof(*page_flip) + state->connectors_len * sizeof(page_flip->connectors[0]));
 	if (page_flip == NULL) {
 		return NULL;
 	}
 	page_flip->connectors_len = state->connectors_len;
 	page_flip->connectors =
-		calloc(page_flip->connectors_len, sizeof(page_flip->connectors[0]));
-	if (page_flip->connectors == NULL) {
-		free(page_flip);
-		return NULL;
-	}
+		(struct wlr_drm_page_flip_connector *)(page_flip + 1);
 	for (size_t i = 0; i < state->connectors_len; i++) {
 		struct wlr_drm_connector *conn = state->connectors[i].connector;
 		page_flip->connectors[i] = (struct wlr_drm_page_flip_connector){
@@ -583,6 +580,7 @@ static void drm_connector_apply_commit(const struct wlr_drm_connector_state *sta
 	crtc->primary->viewport = state->primary_viewport;
 	if (crtc->cursor != NULL) {
 		drm_fb_copy(&crtc->cursor->queued_fb, state->cursor_fb);
+		conn->cursor_plane_enabled = state->active && state->cursor_plane_enabled;
 	}
 	drm_fb_clear(&conn->cursor_pending_fb);
 
@@ -798,6 +796,7 @@ static bool drm_connector_state_update_primary_fb(struct wlr_drm_connector *conn
 
 	output_state_get_buffer_src_box(state->base, &state->primary_viewport.src_box);
 	output_state_get_buffer_dst_box(state->base, &state->primary_viewport.dst_box);
+	state->primary_viewport.transform = state->base->buffer_transform;
 
 	return true;
 }
@@ -912,7 +911,7 @@ static bool drm_connector_prepare(struct wlr_drm_connector_state *conn_state, bo
 		}
 
 		if (conn_state->base->tearing_page_flip && !conn->backend->supports_tearing_page_flips) {
-			wlr_log(WLR_ERROR, "Attempted to submit a tearing page flip to an unsupported backend!");
+			wlr_drm_conn_log(conn, WLR_DEBUG, "Attempted to submit a tearing page flip to an unsupported backend");
 			return false;
 		}
 	}
@@ -998,7 +997,7 @@ static bool drm_connector_commit_state(struct wlr_drm_connector *conn,
 	// we'll wait for all queued page-flips to complete, so we don't need this
 	// safeguard.
 	if (!test_only && pending_dev.nonblock && conn->pending_page_flip != NULL) {
-		wlr_drm_conn_log(conn, WLR_ERROR, "Failed to page-flip output: "
+		wlr_drm_conn_log(conn, WLR_DEBUG, "Failed to page-flip output: "
 			"a page-flip is already pending");
 		goto out;
 	}
@@ -1011,7 +1010,21 @@ static bool drm_connector_commit_state(struct wlr_drm_connector *conn,
 		flags |= DRM_MODE_PAGE_FLIP_ASYNC;
 	}
 
+	bool offloaded_buffer_commit = !test_only &&
+		(state->committed & WLR_OUTPUT_STATE_BUFFER) &&
+		output_state_offload_transform(&conn->output, state) &&
+		state->buffer_transform != WL_OUTPUT_TRANSFORM_NORMAL;
+
+	drm->last_commit_error = 0;
 	ok = drm_commit(drm, &pending_dev, flags, test_only);
+
+	if (!ok && offloaded_buffer_commit &&
+			!pending.base->tearing_page_flip &&
+			drm->last_commit_error != 0 &&
+			drm->last_commit_error != -EBUSY &&
+			drm->last_commit_error != -EAGAIN) {
+		output_offload_transform_failed(&conn->output);
+	}
 
 out:
 	drm_connector_state_finish(&pending);
@@ -1036,14 +1049,18 @@ size_t drm_crtc_get_gamma_lut_size(struct wlr_drm_backend *drm,
 		return (size_t)crtc->legacy_gamma_size;
 	}
 
-	uint64_t gamma_lut_size;
-	if (!get_drm_prop(drm->fd, crtc->id, crtc->props.gamma_lut_size,
-			&gamma_lut_size)) {
-		wlr_log(WLR_ERROR, "Unable to get gamma lut size");
-		return 0;
+	if (!crtc->gamma_lut_size_loaded) {
+		uint64_t gamma_lut_size;
+		if (!get_drm_prop(drm->fd, crtc->id, crtc->props.gamma_lut_size,
+				&gamma_lut_size)) {
+			wlr_log(WLR_ERROR, "Unable to get gamma lut size");
+			return 0;
+		}
+		crtc->gamma_lut_size = (size_t)gamma_lut_size;
+		crtc->gamma_lut_size_loaded = true;
 	}
 
-	return gamma_lut_size;
+	return crtc->gamma_lut_size;
 }
 
 static size_t drm_connector_get_gamma_size(struct wlr_output *output) {
@@ -1703,6 +1720,8 @@ static bool connect_drm_connector(struct wlr_drm_connector *wlr_conn,
 	free(current_modeinfo);
 
 	wlr_output_init(output, &drm->backend, &output_impl, drm->session->event_loop, &state);
+	output->offload_transform_supported = drm->iface == &atomic_iface;
+	wlr_conn->cursor_plane_enabled = true;
 	wlr_output_state_finish(&state);
 
 	// fill out the modes
@@ -2001,7 +2020,22 @@ bool commit_drm_device(struct wlr_drm_backend *drm,
 		.connectors = conn_states,
 		.connectors_len = conn_states_len,
 	};
+	drm->last_commit_error = 0;
 	ok = drm_commit(drm, &dev_state, flags, test_only);
+	if (!ok && !test_only && drm->last_commit_error != 0 &&
+			drm->last_commit_error != -EBUSY &&
+			drm->last_commit_error != -EAGAIN) {
+		for (size_t i = 0; i < conn_states_len; i++) {
+			const struct wlr_output_state *state = conn_states[i].base;
+			struct wlr_output *output = &conn_states[i].connector->output;
+			if ((state->committed & WLR_OUTPUT_STATE_BUFFER) &&
+					output_state_offload_transform(output, state) &&
+					state->buffer_transform != WL_OUTPUT_TRANSFORM_NORMAL &&
+					!wlr_output_test_state(output, state)) {
+				output_offload_transform_failed(output);
+			}
+		}
+	}
 
 out:
 	for (size_t i = 0; i < conn_states_len; i++) {

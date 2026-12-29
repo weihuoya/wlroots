@@ -45,6 +45,9 @@ struct wlr_ext_output_image_capture_source_v1_frame_event {
 
 static const struct ext_output_image_capture_source_manager_v1_interface output_manager_impl;
 
+static void source_update_buffer_constraints(
+	struct wlr_ext_output_image_capture_source_v1 *source);
+
 static struct wlr_ext_output_image_capture_source_manager_v1 *
 output_manager_from_resource(struct wl_resource *resource) {
 	assert(wl_resource_instance_of(resource,
@@ -61,6 +64,7 @@ static void output_source_start(struct wlr_ext_image_capture_source_v1 *base,
 		return;
 	}
 	wlr_output_lock_attach_render(source->output, true);
+	source_update_buffer_constraints(source);
 	if (with_cursors) {
 		wlr_output_lock_software_cursors(source->output, true);
 	}
@@ -75,6 +79,7 @@ static void output_source_stop(struct wlr_ext_image_capture_source_v1 *base) {
 		return;
 	}
 	wlr_output_lock_attach_render(source->output, false);
+	source_update_buffer_constraints(source);
 	if (source->software_cursors_locked) {
 		wlr_output_lock_software_cursors(source->output, false);
 	}
@@ -138,7 +143,8 @@ static void source_handle_output_commit(struct wl_listener *listener,
 	struct wlr_output_event_commit *event = data;
 
 	if (event->state->committed & (WLR_OUTPUT_STATE_MODE |
-			WLR_OUTPUT_STATE_RENDER_FORMAT | WLR_OUTPUT_STATE_ENABLED)) {
+			WLR_OUTPUT_STATE_TRANSFORM | WLR_OUTPUT_STATE_RENDER_FORMAT |
+			WLR_OUTPUT_STATE_ENABLED)) {
 		source_update_buffer_constraints(source);
 	}
 

@@ -244,6 +244,8 @@ struct wlr_vk_render_buffer {
 	VkDeviceMemory memories[WLR_DMABUF_MAX_PLANES];
 	uint32_t mem_count;
 	VkImage image;
+	uint64_t last_timeline_point;
+	struct wl_listener buffer_release;
 
 	// Framebuffer and image view for rendering directly onto the buffer image,
 	// without any color transform.
